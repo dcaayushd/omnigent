@@ -264,20 +264,61 @@ def test_classify_http_overflow_survives_unrelated_oversized_json_integer(
     assert result.actual_tokens == 142000
 
 
+@pytest.mark.parametrize("status_code", [400, 413])
+@pytest.mark.parametrize("is_retryable", [False, True])
+def test_classify_http_deeply_nested_json_falls_back_to_status(
+    retryable_status_codes: list[int],
+    status_code: int,
+    is_retryable: bool,
+) -> None:
+    """Deeply nested JSON does not raise RecursionError out of classification."""
+    codes = [*retryable_status_codes, status_code] if is_retryable else retryable_status_codes
+    exc = _make_http_status_error(status_code, body="[" * 12000 + "0" + "]" * 12000)
+
+    result = classify_llm_error(exc, codes)
+
+    expected_type = RetryableLLMError if is_retryable else PermanentLLMError
+    assert type(result) is expected_type
+    assert result.code == str(status_code)
+
+
+def test_classify_http_deeply_nested_json_still_detects_text_overflow(
+    retryable_status_codes: list[int],
+) -> None:
+    """A RecursionError in JSON decoding falls through to text overflow detection."""
+    body = "[" * 12000 + '"prompt is too long: 210141 tokens > 200000 maximum"' + "]" * 12000
+    exc = _make_http_status_error(400, body=body)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, ContextWindowExceededError)
+    assert result.max_context_tokens == 200000
+    assert result.actual_tokens == 210141
+
+
 def test_classify_http_long_digit_run_stays_linear(
     retryable_status_codes: list[int],
 ) -> None:
-    """Long digit strings without '+' do not trigger quadratic regex backtracking."""
-    body = json.dumps({"padding": "9" * 16000})
-    exc = _make_http_status_error(400, body=body)
+    """An 8x digit-run growth stays near-linear instead of quadratic (~64x, seconds)."""
 
-    started = time.perf_counter()
-    result = classify_llm_error(exc, retryable_status_codes)
-    elapsed = time.perf_counter() - started
+    def _best_elapsed(length: int) -> tuple[RetryableLLMError | PermanentLLMError, float]:
+        exc = _make_http_status_error(400, body=json.dumps({"padding": "9" * length}))
+        best = float("inf")
+        last: RetryableLLMError | PermanentLLMError | None = None
+        for _ in range(3):
+            started = time.perf_counter()
+            last = classify_llm_error(exc, retryable_status_codes)
+            best = min(best, time.perf_counter() - started)
+        assert last is not None
+        return last, best
+
+    _, small_elapsed = _best_elapsed(4000)
+    result, large_elapsed = _best_elapsed(32000)
 
     assert isinstance(result, PermanentLLMError)
     assert result.code == "400"
-    assert elapsed < 0.25
+    # Best-of-3 reduces scheduler jitter; quadratic backtracking grows ~64x (~5s here).
+    assert large_elapsed <= max(small_elapsed * 20, 0.05)
 
 
 def test_classify_unknown_exception(

@@ -99,7 +99,7 @@ def _detect_context_overflow(body: str) -> _OverflowTokens | None:
                         max_context_tokens=int(max_m.group(1)),
                         actual_tokens=int(act_m.group(1)),
                     )
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         pass
 
     # Anthropic: "{input} + {max_tokens} > {limit}"
@@ -198,6 +198,11 @@ def _classify_http_error(
     retry logic to surface ``ContextWindowExceededError`` so the
     workflow can compact and retry.
 
+    Overflow detection runs synchronously over the full response body
+    (display truncation does not bound detection work). Callers on a
+    shared async event loop should offload classification or cap error
+    body sizes upstream before enabling retries on untrusted responses.
+
     :param exc: The HTTP status error from httpx.
     :param retryable_status_codes: Status codes that trigger retry.
     :returns: A :class:`RetryableLLMError`,
@@ -207,11 +212,7 @@ def _classify_http_error(
     status = exc.response.status_code
     # Parse the full body before truncating so large JSON or prefixed messages still match.
     raw_body = _safe_response_text(exc.response, max_chars=None)
-    body = (
-        raw_body[:_MAX_ERROR_BODY_CHARS] + "..."
-        if len(raw_body) > _MAX_ERROR_BODY_CHARS
-        else raw_body
-    )
+    body = _truncate_response_text(raw_body)
     detail = LLMErrorDetail(status_code=status, response_body=body)
     code = str(status)
     message = f"LLM returned HTTP {status}: {body}"
@@ -262,6 +263,16 @@ def compute_backoff_delay(
     return float(delay)
 
 
+def _truncate_response_text(
+    text: str,
+    max_chars: int = _MAX_ERROR_BODY_CHARS,
+) -> str:
+    """Truncate response body text to *max_chars* plus ellipsis for display."""
+    if len(text) > max_chars:
+        return text[:max_chars] + "..."
+    return text
+
+
 def _safe_response_text(
     response: httpx.Response,
     *,
@@ -278,8 +289,8 @@ def _safe_response_text(
         text = response.text
     except Exception:
         return "<unreadable response body>"
-    if max_chars is not None and len(text) > max_chars:
-        return text[:max_chars] + "..."
+    if max_chars is not None:
+        return _truncate_response_text(text, max_chars)
     return text
 
 
